@@ -101,6 +101,8 @@
   .rv .dt { font-size:13px; color:var(--sub); margin-top:1px; }
   .chip { display:inline-flex; align-items:center; gap:5px; border:1px solid #ddd; border-radius:5px; padding:4px 10px; margin:12px 0 10px; font-weight:700; font-size:15px; }
   .chip svg { width:15px; height:15px; color:var(--star); fill:currentColor; }
+  .own { margin-left:auto; display:flex; gap:6px; }
+  .own button { background:#f2f2f4; border:0; border-radius:14px; padding:6px 12px; font-size:13px; color:#555; cursor:pointer; font-family:inherit; }
   .rv p { font-size:15px; line-height:1.55; white-space:pre-wrap; word-break:break-word; }
   .rv .ft { display:flex; gap:22px; margin-top:14px; color:#9a9a9f; pointer-events:none; }
   .rv .ft svg { width:22px; height:22px; }
@@ -233,7 +235,7 @@
   <div class="cwrap">
     <div class="chead">
       <button id="cClose" aria-label="닫기"><svg class="ic" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
-      <b>코멘트</b>
+      <b id="cTitle">코멘트</b>
       <button id="submit" disabled>등록</button>
     </div>
     <div class="cbody">
@@ -296,7 +298,7 @@ function startFirebase() {
     reviews = snap.docs.map(function (d) {
       var x = d.data();
       var t = x.createdAt && x.createdAt.toDate ? x.createdAt.toDate() : new Date();
-      return { nick: x.nick, photo: x.photo || "", rating: x.rating, comment: x.comment || "", time: t.getTime() };
+      return { id: d.id, nick: x.nick, photo: x.photo || "", rating: x.rating, comment: x.comment || "", time: t.getTime() };
     });
     render();
   });
@@ -315,16 +317,37 @@ if (useFB) {
   loadLocal();
 }
 
+function saveLocal() { try { localStorage.setItem(LOCAL_KEY, JSON.stringify(reviews)); } catch (e) {} }
+
+// 이 폰(브라우저)에서 내가 쓴 코멘트의 id 목록 → 내 것만 수정/삭제 버튼이 보임
+function getMine() { try { return JSON.parse(localStorage.getItem("wu_mine")) || []; } catch (e) { return []; } }
+function addMine(id) { var m = getMine(); if (m.indexOf(id) < 0) m.push(id); try { localStorage.setItem("wu_mine", JSON.stringify(m)); } catch (e) {} }
+function removeMine(id) { var m = getMine().filter(function (x) { return x !== id; }); try { localStorage.setItem("wu_mine", JSON.stringify(m)); } catch (e) {} }
+
 function addReview(r) {
   if (useFB) {
     return db.collection("reviews").add({
       nick: r.nick, photo: r.photo, rating: r.rating, comment: r.comment,
       createdAt: firebase.firestore.FieldValue.serverTimestamp()
-    });
+    }).then(function (ref) { return ref.id; });
   }
-  reviews.unshift({ nick: r.nick, photo: r.photo, rating: r.rating, comment: r.comment, time: Date.now() });
-  try { localStorage.setItem(LOCAL_KEY, JSON.stringify(reviews)); } catch (e) {}
-  render();
+  var id = "l" + Date.now();
+  reviews.unshift({ id: id, nick: r.nick, photo: r.photo, rating: r.rating, comment: r.comment, time: Date.now() });
+  saveLocal(); render();
+  return Promise.resolve(id);
+}
+function updateReview(id, r) {
+  if (useFB) {
+    return db.collection("reviews").doc(id).update({ nick: r.nick, photo: r.photo, rating: r.rating, comment: r.comment });
+  }
+  reviews.forEach(function (x) { if (x.id === id) { x.nick = r.nick; x.photo = r.photo; x.rating = r.rating; x.comment = r.comment; } });
+  saveLocal(); render();
+  return Promise.resolve();
+}
+function deleteReview(id) {
+  if (useFB) { return db.collection("reviews").doc(id).delete(); }
+  reviews = reviews.filter(function (x) { return x.id !== id; });
+  saveLocal(); render();
   return Promise.resolve();
 }
 
@@ -390,7 +413,21 @@ function render() {
     var w = document.createElement("div");
     var nm = document.createElement("div"); nm.className = "nm"; nm.textContent = r.nick;
     var dt = document.createElement("div"); dt.className = "dt"; dt.textContent = fmtDate(r.time);
-    w.appendChild(nm); w.appendChild(dt); h.appendChild(w); d.appendChild(h);
+    w.appendChild(nm); w.appendChild(dt); h.appendChild(w);
+    if (getMine().indexOf(r.id) >= 0) {
+      var own = document.createElement("div"); own.className = "own";
+      var eb = document.createElement("button"); eb.textContent = "수정";
+      var db2 = document.createElement("button"); db2.textContent = "삭제";
+      (function (rid) {
+        eb.addEventListener("click", function () { var t = reviews.filter(function (x) { return x.id === rid; })[0]; if (t) openComposer(t.rating, t); });
+        db2.addEventListener("click", function () {
+          if (!confirm("이 코멘트를 삭제할까요?")) return;
+          deleteReview(rid).then(function () { removeMine(rid); render(); }).catch(function () { alert("삭제에 실패했어요. 잠시 후 다시 시도해 주세요."); });
+        });
+      })(r.id);
+      own.appendChild(eb); own.appendChild(db2); h.appendChild(own);
+    }
+    d.appendChild(h);
     var chip = document.createElement("div"); chip.className = "chip";
     chip.innerHTML = '<svg viewBox="0 0 24 24"><use href="#i-star"/></svg>' + r.rating.toFixed(1);
     d.appendChild(chip);
@@ -453,17 +490,26 @@ function paintC() {
 }
 function check() { $("submit").disabled = !($("nick").value.trim() && rating > 0); }
 
-function openComposer(startRating) {
+var editingId = null;
+function openComposer(startRating, review) {
   var saved = {}; try { saved = JSON.parse(localStorage.getItem("wu_profile")) || {}; } catch (e) {}
-  if (!$("nick").value) $("nick").value = saved.nick || "";
-  if (!photo) { photo = saved.photo || ""; paintAv(); }
+  if (review) {
+    editingId = review.id;
+    $("nick").value = review.nick; photo = review.photo || ""; $("comment").value = review.comment || "";
+    $("cTitle").textContent = "코멘트 수정"; $("submit").textContent = "저장";
+  } else {
+    editingId = null;
+    $("nick").value = saved.nick || ""; photo = saved.photo || ""; $("comment").value = "";
+    $("cTitle").textContent = "코멘트"; $("submit").textContent = "등록";
+  }
+  paintAv();
   rating = startRating || 0; paintC();
   $("composer").classList.add("open");
   // 버튼을 누른 직후라 브라우저가 소리 재생을 허용함
   bgm.currentTime = 0;
   bgm.play().catch(function () {});
 }
-function closeComposer() { $("composer").classList.remove("open"); bgm.pause(); }
+function closeComposer() { $("composer").classList.remove("open"); bgm.pause(); editingId = null; }
 
 $("cmtBtn").addEventListener("click", function () { openComposer(0); });
 $("bigRow").addEventListener("click", function (e) { openComposer(ratingFromTap(e, $("bigRow"))); });
@@ -493,9 +539,12 @@ $("submit").addEventListener("click", function () {
   var btn = this; btn.disabled = true;
   var r = { nick: $("nick").value.trim(), photo: photo, rating: rating, comment: $("comment").value.trim() };
   try { localStorage.setItem("wu_profile", JSON.stringify({ nick: r.nick, photo: r.photo })); } catch (e) {}
-  addReview(r).then(function () {
+  var job;
+  if (editingId) { job = updateReview(editingId, r); }
+  else { job = addReview(r).then(function (id) { addMine(id); render(); }); }
+  job.then(function () {
     $("comment").value = ""; closeComposer(); window.scrollTo(0, 0);
-  }).catch(function () { alert("등록에 실패했어요. 잠시 후 다시 시도해 주세요."); btn.disabled = false; });
+  }).catch(function () { alert("저장에 실패했어요. 잠시 후 다시 시도해 주세요."); btn.disabled = false; });
 });
 
 render();
